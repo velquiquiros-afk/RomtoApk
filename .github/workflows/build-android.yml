@@ -26,18 +26,23 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Configure Android SDK
-        uses: android-actions/setup-android@v4
-        with:
-          accept-android-sdk-licenses: true
-          log-accepted-android-sdk-licenses: false
-
+      
       - name: Install Android SDK and NDK
         run: |
+          yes | sdkmanager --licenses
+
           sdkmanager --install \
-            "platforms;android-37" \
+            "platforms;android-37.0" \
             "ndk;30.0.15729638" \
             "cmake;3.25.0"
+
+      - name: Fix Android 37 platform path
+        run: |
+          cd "$ANDROID_HOME/platforms"
+          if [ -d android-37.0 ] && [ ! -e android-37 ]; then
+            ln -s android-37.0 android-37
+          fi
+
 
       - name: Configure Gradle
         uses: gradle/actions/setup-gradle@v4
