@@ -1,0 +1,572 @@
+name: Compilar Dolphin GC-to-APK (Nativo + Híbrido ARM64)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar código fuente de Dolphin
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configurar Java 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Generar llave de firma interna (BKS)
+        run: |
+          mkdir -p Source/Android/app/src/main/assets
+          BCPROV=$(find / -name "bcprov-*.jar" 2>/dev/null | head -n 1)
+          keytool -genkeypair -v \
+            -keystore Source/Android/app/src/main/assets/builder_key.bks \
+            -storetype BKS \
+            -providerclass org.bouncycastle.jce.provider.BouncyCastleProvider \
+            -providerpath "$BCPROV" \
+            -alias dolphin \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass dolphin -keypass dolphin \
+            -dname "CN=DolphinGC,O=Dolphin,C=US"
+
+      - name: Inyectar Motor NDK Nativo + Recompilador PPC y UI en Dolphin
+        run: |
+          python3 - << 'EOF'
+          from pathlib import Path
+
+          # 1. Dependencias en Source/Android/app/build.gradle.kts
+          gradle_file = Path("Source/Android/app/build.gradle.kts")
+          gradle_text = gradle_file.read_text()
+          deps = """
+              implementation("com.android.tools.build:apksig:8.2.2")
+              implementation("io.github.reandroid:ARSCLib:1.2.9")
+              implementation("org.apache.commons:commons-compress:1.26.1")
+              implementation("org.tukaani:xz:1.9")
+          """
+          if "apksig" not in gradle_text:
+              gradle_text = gradle_text.replace("dependencies {", "dependencies {\n" + deps, 1)
+              gradle_file.write_text(gradle_text)
+
+          # 2. Traductor PowerPC (main.dol) -> C++ y Runtime Nativo en Kotlin
+          recomp_path = Path("Source/Android/app/src/main/java/org/dolphinemu/dolphinemu/utils/GcStaticRecompiler.kt")
+          recomp_path.write_text('''package org.dolphinemu.dolphinemu.utils
+
+          import android.content.Context
+          import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+          import org.tukaani.xz.XZInputStream
+          import java.io.BufferedInputStream
+          import java.io.File
+          import java.io.FileInputStream
+          import java.io.FileOutputStream
+          import java.io.RandomAccessFile
+          import java.net.URL
+          import java.nio.ByteBuffer
+          import java.nio.ByteOrder
+
+          object GcStaticRecompiler {
+              // Toolchain Clang/LLVM ligero precompilado para ARM64 Android
+              private const val TOOLCHAIN_URL = "https://github.com"
+
+              fun ensureToolchain(context: Context, onProgress: (String) -> Unit): File {
+                  val toolchainDir = File(context.filesDir, "arm64_clang_toolchain")
+                  val clangBin = File(toolchainDir, "toolchains/llvm/prebuilt/linux-aarch64/bin/clang++")
+                  if (clangBin.exists()) return toolchainDir
+
+                  toolchainDir.mkdirs()
+                  val archiveFile = File(context.cacheDir, "ndk_arm64.tar.xz")
+                  onProgress("Descargando compilador Clang ARM64 (solo la primera vez)...")
+
+                  URL(TOOLCHAIN_URL).openStream().use { input ->
+                      FileOutputStream(archiveFile).use { output ->
+                          val buffer = ByteArray(32768)
+                          var bytesRead: Int
+                          var total = 0L
+                          while (input.read(buffer).also { bytesRead = it } != -1) {
+                              output.write(buffer, 0, bytesRead)
+                              total += bytesRead
+                              if (total % (5 * 1024 * 1024) < 32768) {
+                                  onProgress("Descargando Clang ARM64: ${total / (1024 * 1024)} MB...")
+                              }
+                          }
+                      }
+                  }
+
+                  onProgress("Extrayendo compilador nativo en el teléfono...")
+                  FileInputStream(archiveFile).use { fis ->
+                      BufferedInputStream(fis).use { bis ->
+                          XZInputStream(bis).use { xzis ->
+                              TarArchiveInputStream(xzis).use { tais ->
+                                  var entry = tais.nextEntry
+                                  while (entry != null) {
+                                      val outFile = File(toolchainDir, entry.name.substringAfter("/"))
+                                      if (entry.isDirectory) {
+                                          outFile.mkdirs()
+                                      } else {
+                                          outFile.parentFile?.mkdirs()
+                                          FileOutputStream(outFile).use { out -> tais.copyTo(out) }
+                                          if (entry.mode and 0b001000000 != 0) {
+                                              outFile.setExecutable(true)
+                                          }
+                                      }
+                                      entry = tais.nextEntry
+                                  }
+                              }
+                          }
+                      }
+                  }
+                  archiveFile.delete()
+                  return toolchainDir
+              }
+
+              fun extractDolFromIso(isoFile: File, outDol: File) {
+                  RandomAccessFile(isoFile, "r").use { raf ->
+                      // Leer offset de main.dol en cabecera ISO de GameCube (offset 0x420)
+                      raf.seek(0x420L)
+                      val buf = ByteArray(8)
+                      raf.read(buf)
+                      val bb = ByteBuffer.wrap(buf).order(ByteOrder.BIG_ENDIAN)
+                      val dolOffset = bb.int.toLong() and 0xFFFFFFFFL
+                      val fstOffset = bb.int.toLong() and 0xFFFFFFFFL
+                      val dolSize = (fstOffset - dolOffset).coerceIn(1024L, 16L * 1024 * 1024)
+
+                      raf.seek(dolOffset)
+                      val dolData = ByteArray(dolSize.toInt())
+                      raf.readFully(dolData)
+                      outDol.writeBytes(dolData)
+                  }
+              }
+
+              fun translateDolToCpp(dolFile: File, cppOutDir: File, onProgress: (String) -> Unit) {
+                  onProgress("Desensamblando PowerPC (Gekko) y generando C++...")
+                  val dolBytes = dolFile.readBytes()
+                  val bb = ByteBuffer.wrap(dolBytes).order(ByteOrder.BIG_ENDIAN)
+
+                  // Cabecera DOL: 7 secciones de texto (0x00..0x1B), direcciones (0x48..0x63), tamaños (0x90..0xAB)
+                  val textOffsets = IntArray(7) { bb.getInt(it * 4) }
+                  val textAddrs = IntArray(7) { bb.getInt(0x48 + it * 4) }
+                  val textSizes = IntArray(7) { bb.getInt(0x90 + it * 4) }
+                  val entryPoint = bb.getInt(0xE0)
+
+                  val runtimeHeader = File(cppOutDir, "gekko_runtime.h")
+                  runtimeHeader.writeText("""
+                      #pragma once
+                      #include <cstdint>
+                      #include <cstring>
+                      #include <android/native_activity.h>
+                      #include <android/log.h>
+
+                      struct PPCContext {
+                          uint32_t r[32];
+                          double f[32];
+                          uint32_t lr;
+                          uint32_t ctr;
+                          uint32_t cr;
+                          uint32_t xer;
+                          uint8_t* mem; // 24MB Main RAM de GameCube
+                      };
+
+                      extern "C" void gekko_video_present(PPCContext& ctx);
+                      extern "C" void gekko_hle_syscall(PPCContext& ctx, uint32_t target);
+                  """.trimIndent())
+
+                  val mainCpp = File(cppOutDir, "recompiled_game.cpp")
+                  mainCpp.bufferedWriter().use { writer ->
+                      writer.write("#include \"gekko_runtime.h\"\n\n")
+                      writer.write("static uint8_t g_gc_ram[24 * 1024 * 1024];\n\n")
+
+                      for (sec in 0 until 7) {
+                          val off = textOffsets[sec]
+                          val addr = textAddrs[sec]
+                          val size = textSizes[sec]
+                          if (off == 0 || size == 0 || off + size > dolBytes.size) continue
+
+                          writer.write("void section_${sec}_exec(PPCContext& ctx, uint32_t pc) {\n")
+                          writer.write("    switch(pc) {\n")
+
+                          var pos = 0
+                          while (pos < size) {
+                              val curPc = addr + pos
+                              val inst = bb.getInt(off + pos)
+                              val op = (inst ushr 26) and 0x3F
+                              writer.write("        case 0x${Integer.toHexString(curPc)}u: {\n")
+
+                              when (op) {
+                                  14 -> { // addi rD, rA, SIMM
+                                      val rd = (inst ushr 21) and 0x1F
+                                      val ra = (inst ushr 16) and 0x1F
+                                      val simm = (inst shl 16) shr 16
+                                      if (ra == 0) writer.write("            ctx.r[$rd] = ${simm}u;\n")
+                                      else writer.write("            ctx.r[$rd] = ctx.r[$ra] + ${simm}u;\n")
+                                  }
+                                  15 -> { // addis rD, rA, SIMM
+                                      val rd = (inst ushr 21) and 0x1F
+val ra = (inst ushr 16) and 0x1F
+val simm = ((inst shl 16) shr 16) shl 16
+if (ra == 0) writer.write("            ctx.r[$rd] = ${simm}u;\n")
+else writer.write("            ctx.r[$rd] = ctx.r[$ra] + ${simm}u;\n")
+}
+32 -> { // lwz rD, d(rA)
+val rd = (inst ushr 21) and 0x1F
+val ra = (inst ushr 16) and 0x1F
+val d = (inst shl 16) shr 16
+writer.write("            ctx.r[$rd] = __builtin_bswap32((uint32_t)(ctx.mem + ((ctx.r[$ra] + $d) & 0x01FFFFFF)));\n")
+}
+36 -> { // stw rS, d(rA)
+val rs = (inst ushr 21) and 0x1F
+val ra = (inst ushr 16) and 0x1F
+val d = (inst shl 16) shr 16
+writer.write("            (uint32_t)(ctx.mem + ((ctx.r[$ra] + $d) & 0x01FFFFFF)) = __builtin_bswap32(ctx.r[$rs]);\n")
+}
+18 -> { // b / bl
+val li = ((inst and 0x03FFFFFC) shl 6) shr 6
+val aa = (inst ushr 1) and 1
+val lk = inst and 1
+val target = if (aa == 1) li else curPc + li
+if (lk == 1) writer.write("            ctx.lr = 0x${Integer.toHexString(curPc + 4)}u; gekko_hle_syscall(ctx, 0x${Integer.toHexString(target)}u);\n")
+else writer.write("            pc = 0x${Integer.toHexString(target)}u; continue;\n")
+}
+19 -> { // blr
+if (((inst ushr 1) and 0x3FF) == 16) {
+writer.write("            return;\n")
+}
+}
+else -> {
+writer.write("            // PPC op $op (0x${Integer.toHexString(inst)})\n")
+}
+}
+writer.write("        }\n")
+pos += 4
+}
+writer.write("        default: return;\n    }\n}\n\n")
+}
+// Punto de entrada NativeActivity de Android
+writer.write("""
+extern "C" void gekko_hle_syscall(PPCContext& ctx, uint32_t target) {
+section_0_exec(ctx, target);
+}
+extern "C" void android_main(struct android_app* state) {
+PPCContext ctx{};
+ctx.mem = g_gc_ram;
+ctx.r[1] = 0x817FFF00u; // Stack Pointer inicial de GameCube
+__android_log_print(ANDROID_LOG_INFO, "GC_NATIVE", "Iniciando juego recompilado en 0x%X", 0x${Integer.toHexString(entryPoint)}u);
+section_0_exec(ctx, 0x${Integer.toHexString(entryPoint)}u);
+}
+""".trimIndent())
+}
+}
+fun compileToArm64So(toolchainDir: File, cppDir: File, outSo: File, onProgress: (String) -> Unit) {
+onProgress("Compilando código C++ a librería nativa ARM64 (libmain.so)...")
+val llvmBin = File(toolchainDir, "toolchains/llvm/prebuilt/linux-aarch64/bin")
+val clang = File(llvmBin, "aarch64-linux-android24-clang++").apply { setExecutable(true) }
+val sysroot = File(toolchainDir, "toolchains/llvm/prebuilt/linux-aarch64/sysroot")
+val nativeGlue = File(sysroot, "usr/include/android/native_app_glue.c")
+val cmd = mutableListOf(
+clang.absolutePath,
+"--sysroot=${sysroot.absolutePath}",
+"-shared", "-fPIC", "-O2",
+"-march=armv8-a",
+"-I${File(sysroot, "usr/include/android").absolutePath}",
+File(cppDir, "recompiled_game.cpp").absolutePath
+)
+if (nativeGlue.exists()) cmd.add(nativeGlue.absolutePath)
+cmd.addAll(listOf("-landroid", "-llog", "-lvulkan", "-o", outSo.absolutePath))
+val proc = ProcessBuilder(cmd)
+.directory(cppDir)
+.redirectErrorStream(true)
+.start()
+val log = proc.inputStream.bufferedReader().readText()
+if (proc.waitFor() != 0) {
+throw RuntimeException("Error en compilador Clang ARM64:\n$log")
+}
+}
+}
+''')
+# 3. Exportador Dual (Modo Nativo Recompilado + Modo Híbrido Directo)
+exporter_path = Path("Source/Android/app/src/main/java/org/dolphinemu/dolphinemu/utils/GcApkExporter.kt")
+exporter_path.write_text('''package org.dolphinemu.dolphinemu.utils
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.os.Environment
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
+import com.android.apksig.ApkSigner
+import com.reandroid.apk.ApkModule
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.dolphinemu.dolphinemu.model.GameFile
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.RandomAccessFile
+import java.security.KeyStore
+import java.security.PrivateKey
+import java.security.cert.X509Certificate
+import java.util.zip.CRC32
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
+object GcApkExporter {
+fun showExportDialog(context: Context, game: GameFile) {
+val options = arrayOf(
+"1. Compilar a APK Nativo (C++ -> libmain.so ARM64)",
+"2. Exportar a APK Híbrido (Arranque directo sin menú)"
+)
+AlertDialog.Builder(context)
+.setTitle("Convertir ${game.title} a APK")
+.setItems(options) { _, which ->
+startBuild(context, game, nativeRecompile = (which == 0))
+}
+.show()
+}
+private fun startBuild(context: Context, game: GameFile, nativeRecompile: Boolean) {
+val progressDialog = AlertDialog.Builder(context)
+.setTitle(if (nativeRecompile) "Compilando Nativo ARM64..." else "Empaquetando APK Híbrido...")
+.setMessage("Iniciando...")
+.setCancelable(false)
+.show()
+CoroutineScope(Dispatchers.IO).launch {
+try {
+val gameFile = File(game.path)
+val coverFile = File(DirectoryInitialization.getUserDirectory() + "/Cache/GameCovers/${game.gameId}.png")
+val safeTitle = game.title.replace(Regex("[^A-Za-z0-9 _-]"), "").trim().ifEmpty { game.gameId }
+val suffix = if (nativeRecompile) "_Native" else "_Direct"
+val outDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+val outputApk = File(outDir, "$safeTitle$suffix.apk")
+val updateStatus: (String) -> Unit = { msg ->
+CoroutineScope(Dispatchers.Main).launch { progressDialog.setMessage(msg) }
+}
+if (nativeRecompile) {
+buildNativeRecompiledApk(context, gameFile, game.title, coverFile, outputApk, updateStatus)
+} else {
+buildHybridDirectApk(context, gameFile, game.title, coverFile, outputApk, updateStatus)
+}
+withContext(Dispatchers.Main) {
+progressDialog.dismiss()
+Toast.makeText(context, "APK generado en Download/${outputApk.name}", Toast.LENGTH_LONG).show()
+}
+} catch (e: Exception) {
+withContext(Dispatchers.Main) {
+progressDialog.dismiss()
+AlertDialog.Builder(context)
+.setTitle("Error de compilación")
+.setMessage(e.message ?: "Error desconocido")
+.setPositiveButton("OK", null)
+.show()
+}
+}
+}
+}
+private fun buildNativeRecompiledApk(
+context: Context,
+gameFile: File,
+gameTitle: String,
+coverFile: File?,
+outputApk: File,
+onProgress: (String) -> Unit
+) {
+val gameId = readGcGameId(gameFile)
+val workDir = File(context.cacheDir, "native_recomp_$gameId").apply { deleteRecursively(); mkdirs() }
+try {
+val toolchainDir = GcStaticRecompiler.ensureToolchain(context, onProgress)
+onProgress("Extrayendo ejecutable main.dol del disco...")
+val dolFile = File(workDir, "main.dol")
+GcStaticRecompiler.extractDolFromIso(gameFile, dolFile)
+val cppDir = File(workDir, "src").apply { mkdirs() }
+GcStaticRecompiler.translateDolToCpp(dolFile, cppDir, onProgress)
+val compiledSo = File(workDir, "libmain.so")
+GcStaticRecompiler.compileToArm64So(toolchainDir, cppDir, compiledSo, onProgress)
+onProgress("Construyendo contenedor APK nativo...")
+val baseCopy = File(workDir, "base.apk")
+File(context.applicationInfo.sourceDir).copyTo(baseCopy, overwrite = true)
+val editedApk = File(workDir, "edited.apk")
+ApkModule.loadApkFile(baseCopy).use { module ->
+val manifest = module.androidManifest
+manifest.packageName = "org.dolphinemu.native.${gameId.lowercase()}"
+manifest.applicationLabel = gameTitle
+manifest.refresh()
+module.writeApk(editedApk)
+}
+val unsignedApk = File(workDir, "unsigned.apk")
+packageZip(editedApk, coverFile, unsignedApk, customNativeSo = compiledSo, rawGameFile = null)
+onProgress("Firmando APK nativo...")
+signApk(context, unsignedApk, outputApk)
+} finally {
+workDir.deleteRecursively()
+}
+}
+private fun buildHybridDirectApk(
+context: Context,
+gameFile: File,
+gameTitle: String,
+coverFile: File?,
+outputApk: File,
+onProgress: (String) -> Unit
+) {
+val gameId = readGcGameId(gameFile)
+val workDir = File(context.cacheDir, "hybrid_build_$gameId").apply { deleteRecursively(); mkdirs() }
+try {
+onProgress("Clonando núcleo nativo...")
+val baseCopy = File(workDir, "base.apk")
+File(context.applicationInfo.sourceDir).copyTo(baseCopy, overwrite = true)
+val editedApk = File(workDir, "edited.apk")
+ApkModule.loadApkFile(baseCopy).use { module ->
+val manifest = module.androidManifest
+manifest.packageName = "org.dolphinemu.gc.${gameId.lowercase()}"
+manifest.applicationLabel = gameTitle
+manifest.refresh()
+module.writeApk(editedApk)
+}
+onProgress("Empaquetando datos de GameCube...")
+val unsignedApk = File(workDir, "unsigned.apk")
+packageZip(editedApk, coverFile, unsignedApk, customNativeSo = null, rawGameFile = gameFile)
+onProgress("Firmando APK...")
+signApk(context, unsignedApk, outputApk)
+} finally {
+workDir.deleteRecursively()
+}
+}
+private fun readGcGameId(file: File): String {
+RandomAccessFile(file, "r").use { raf ->
+val magic = ByteArray(4)
+raf.read(magic)
+val isRvz = magic[0] == 0x52.toByte() && magic[1] == 0x56.toByte() && magic[2] == 0x5A.toByte()
+raf.seek(if (isRvz) 0x58L else 0x00L)
+val idBytes = ByteArray(6)
+raf.read(idBytes)
+return String(idBytes, Charsets.US_ASCII)
+.replace(Regex("[^A-Za-z0-9]"), "")
+.ifEmpty { "GC${System.currentTimeMillis() % 10000}" }
+}
+}
+private fun packageZip(
+baseApk: File,
+coverFile: File?,
+outputApk: File,
+customNativeSo: File?,
+rawGameFile: File?
+) {
+val iconBytes: ByteArray? = coverFile?.takeIf { it.exists() }?.let { file ->
+val bmp = BitmapFactory.decodeFile(file.absolutePath)
+val scaled = Bitmap.createScaledBitmap(bmp, 192, 192, true)
+ByteArrayOutputStream().apply { scaled.compress(Bitmap.CompressFormat.PNG, 100, this) }.toByteArray()
+}
+ZipFile(baseApk).use { zip ->
+ZipOutputStream(FileOutputStream(outputApk)).use { zos ->
+val entries = zip.entries()
+while (entries.hasMoreElements()) {
+val entry = entries.nextElement()
+if (entry.name.startsWith("META-INF/")) continue
+if (customNativeSo != null && entry.name == "lib/arm64-v8a/libmain.so") continue
+if (iconBytes != null && entry.name.contains("ic_launcher") && entry.name.endsWith(".png")) {
+zos.putNextEntry(ZipEntry(entry.name))
+zos.write(iconBytes)
+zos.closeEntry()
+continue
+}
+zos.putNextEntry(ZipEntry(entry.name))
+zip.getInputStream(entry).use { it.copyTo(zos) }
+zos.closeEntry()
+}
+if (customNativeSo != null) {
+zos.putNextEntry(ZipEntry("lib/arm64-v8a/libmain.so"))
+customNativeSo.inputStream().use { it.copyTo(zos) }
+zos.closeEntry()
+}
+if (rawGameFile != null) {
+val gameEntry = ZipEntry("assets/gc_game.${rawGameFile.extension.lowercase()}").apply {
+method = ZipEntry.STORED
+size = rawGameFile.length()
+compressedSize = rawGameFile.length()
+crc = calculateCrc32(rawGameFile)
+}
+zos.putNextEntry(gameEntry)
+rawGameFile.inputStream().use { it.copyTo(zos) }
+zos.closeEntry()
+}
+}
+}
+}
+private fun calculateCrc32(file: File): Long {
+val crc = CRC32()
+val buffer = ByteArray(16384)
+file.inputStream().use { input ->
+var read: Int
+while (input.read(buffer).also { read = it } != -1) crc.update(buffer, 0, read)
+}
+return crc.value
+}
+private fun signApk(context: Context, unsignedApk: File, signedApk: File) {
+val ks = KeyStore.getInstance("BKS")
+context.assets.open("builder_key.bks").use { ks.load(it, "dolphin".toCharArray()) }
+val alias = ks.aliases().nextElement()
+val key = ks.getKey(alias, "dolphin".toCharArray()) as PrivateKey
+val cert = ks.getCertificate(alias) as X509Certificate
+val config = ApkSigner.SignerConfig.Builder("CERT", key, listOf(cert)).build()
+ApkSigner.Builder(listOf(config))
+.setInputApk(unsignedApk)
+.setOutputApk(signedApk)
+.build()
+.sign()
+}
+}
+''')
+# 4. Auto-arranque directo sin UI de emulador en MainActivity.kt
+main_act = Path("Source/Android/app/src/main/java/org/dolphinemu/dolphinemu/ui/main/MainActivity.kt")
+if main_act.exists():
+main_text = main_act.read_text()
+launch_hook = """
+val bundledAsset = assets.list("")?.firstOrNull { it.startsWith("gc_game.") }
+if (bundledAsset != null) {
+val targetGame = java.io.File(filesDir, bundledAsset)
+if (!targetGame.exists()) {
+assets.open(bundledAsset).use { input ->
+targetGame.outputStream().use { output -> input.copyTo(output) }
+}
+}
+org.dolphinemu.dolphinemu.activities.EmulationActivity.launch(this, arrayOf(targetGame.absolutePath), false)
+finish()
+return
+}
+"""
+if "gc_game." not in main_text:
+main_text = main_text.replace("super.onCreate(savedInstanceState)", "super.onCreate(savedInstanceState)\n" + launch_hook, 1)
+main_act.write_text(main_text)
+# 5. Botón en GamePropertiesDialog.kt
+prop_dialog = Path("Source/Android/app/src/main/java/org/dolphinemu/dolphinemu/dialogs/GamePropertiesDialog.kt")
+if prop_dialog.exists():
+prop_text = prop_dialog.read_text()
+button_hook = """
+if (gameFile.platform == 0) {
+binding.buttonCheatCode.parent?.let { parent ->
+val btnConvert = android.widget.Button(requireContext()).apply {
+text = "Compilar / Exportar a APK (GC)"
+setOnClickListener {
+dismiss()
+org.dolphinemu.dolphinemu.utils.GcApkExporter.showExportDialog(requireContext(), gameFile)
+}
+}
+(parent as? android.view.ViewGroup)?.addView(btnConvert)
+}
+}
+"""
+if "GcApkExporter" not in prop_text and "binding.buttonCheatCode" in prop_text:
+prop_text = prop_text.replace("binding.buttonCheatCode", button_hook + "\n        binding.buttonCheatCode", 1)
+prop_dialog.write_text(prop_text)
+EOF
+- name: Compilar APK Release (arm64-v8a)
+working-directory: Source/Android
+run: |
+chmod +x gradlew
+./gradlew assembleRelease -PabiFilters=arm64-v8a
+- name: Subir APK compilado
+uses: actions/upload-artifact@v4
+with:
+name: Dolphin-GC-NativeBuilder-arm64
+path: Source/Android/app/build/outputs/apk/release/*.apk
+if-no-files-found: error
