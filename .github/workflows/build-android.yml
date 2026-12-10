@@ -23,6 +23,11 @@ jobs:
       - name: Setup Android SDK & NDK
         uses: android-actions/setup-android@v3
 
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-root-directory: Source/Android
+
       - name: Fix build.gradle.kts syntax
         run: |
           cat << 'EOF' > Source/Android/build.gradle.kts
@@ -35,11 +40,10 @@ jobs:
           }
           EOF
 
-      - name: Compile Native APK (arm64-v8a)
+      - name: Build Native APK with Gradle
         working-directory: Source/Android
         run: |
-          chmod +x gradlew
-          ./gradlew assembleDebug \
+          gradle assembleDebug \
             -Pandroid.injected.build.abi=arm64-v8a \
             --no-daemon \
             --stacktrace
